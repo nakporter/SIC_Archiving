@@ -1,17 +1,25 @@
-"""Archive SOCET SET projects to the network, staging them on the Desktop.
+r"""Archive SOCET SET projects to the network, staging them on the Desktop.
 
-Usage:  python archive_socet.py [--dry-run] [<ProjectName> ...]
+Usage:  python archive_socet.py [--dry-run] [--user USER] [<ProjectName> ...]
 
 With no project names, a numbered menu of projects is shown.
+
+Network login: if \\gigas\DTM_Projects is not already reachable, you are asked
+for a username and password. Pass --user to log in as a specific account
+(e.g. --user DOMAIN\\username). The password is always typed at a hidden
+prompt, never on the command line, and the login is removed when the script
+ends. A connection that existed before the script started is left alone.
 
 Originals are only deleted after you answer "y" to Continue and the network
 copy has been verified by checksum.
 """
+import argparse
 import gzip
 import hashlib
 import os
 import shutil
 import stat
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
@@ -22,7 +30,8 @@ IMAGES_ROOT = Path(r"E:\Socet\images")
 SOCET_DATA = Path(r"C:\SOCET_SET_5.6.0\data")
 LOCATION_LIST = Path(r"C:\SOCET_SET_5.6.0\internal_dbs\DEVICE\location.list")
 
-NETWORK_ROOT = Path(r"\\gigas\DTM_Projects\Archiving")
+NETWORK_SHARE = r"\\gigas\DTM_Projects"
+NETWORK_ROOT = Path(NETWORK_SHARE) / "Archiving"
 
 GZIP_TYPES = {".dte", ".dtp", ".dtf", ".img", ".tif", ".raw", ".cub"}
 CHUNK = 8 * 1024 * 1024
@@ -45,6 +54,30 @@ def remove(path):
     """Delete a file, even if it is read-only (like rm -f)."""
     os.chmod(path, stat.S_IWRITE)
     os.remove(path)
+
+
+def connect_share(user=None):
+    """Log in to the network share if needed.
+
+    Returns True if this script made the connection (so it must remove it).
+    Windows asks for the password itself, at a hidden prompt.
+    """
+    if user is None and NETWORK_ROOT.is_dir():
+        return False   # already connected, e.g. by the .bat file or Explorer
+    if user is None:
+        print(f"Cannot reach {NETWORK_ROOT}. Log in with your gigas account.")
+        user = input("Username (e.g. DOMAIN\\username): ").strip()
+        if not user:
+            sys.exit("No username given. Nothing was changed.")
+    print(f"Connecting to {NETWORK_SHARE} as {user}...")
+    result = subprocess.run(["net", "use", NETWORK_SHARE, f"/user:{user}", "*"])
+    if result.returncode != 0:
+        sys.exit(f"Could not log in to {NETWORK_SHARE}. Nothing was changed.")
+    return True
+
+
+def disconnect_share():
+    subprocess.run(["net", "use", NETWORK_SHARE, "/delete", "/y"], capture_output=True)
 
 
 def junk_files(data_dir, images_dir):
@@ -280,11 +313,17 @@ def choose_projects():
 
 
 def main():
-    args = sys.argv[1:]
-    dry = "--dry-run" in args
-    names = [a for a in args if a != "--dry-run"]
-    if any(n.startswith("-") for n in names):
-        sys.exit("Usage: python archive_socet.py [--dry-run] [<ProjectName> ...]")
+    parser = argparse.ArgumentParser(
+        description="Archive SOCET SET projects to \\\\gigas, staging them on the Desktop.")
+    parser.add_argument("projects", nargs="*", metavar="ProjectName",
+                        help="projects to archive (omit for a numbered menu)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="list what would be done without changing anything")
+    parser.add_argument("--user", metavar="USER",
+                        help="log in to gigas as this account (password is asked for)")
+    args = parser.parse_args()
+
+    names, dry = args.projects, args.dry_run
     if not names:
         names = choose_projects()
         if not names:
@@ -294,6 +333,15 @@ def main():
     names = list({n.lower(): n for n in names}.values())
     projects = [Project(n) for n in names]
 
+    connected = connect_share(args.user)
+    try:
+        run(projects, dry)
+    finally:
+        if connected:
+            disconnect_share()
+
+
+def run(projects, dry):
     # Check everything before changing anything
     problems = [msg for p in projects for msg in p.problems()]
     if not NETWORK_ROOT.is_dir():
