@@ -26,9 +26,10 @@ set "PATH=%OSGEO4W_ROOT%\bin;%PATH%"
 REM 3. Run all QGIS/OSGeo4W startup scripts
 for %%f in ("%OSGEO4W_ROOT%\etc\ini\*.bat") do call "%%f"
 
-REM 4. Switch to your script's directory and run it
-cd /d "C:\Users\Workshop_Guest\Desktop\SIC_Archiving-main"
-python "C:\Users\Workshop_Guest\Desktop\SIC_Archiving-main\archive_socet.py" %*
+REM 4. Run the script that sits in the same folder as this .bat file,
+REM    wherever that is (any user's Desktop, or a shared folder on C:\)
+cd /d "%~dp0"
+python "%~dp0archive_socet.py" %*
 
 REM 5. Disconnect the network share so the next user doesn't inherit this session
 net use "\\gigas\DTM_Projects" /delete /y >nul 2>&1
