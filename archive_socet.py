@@ -4,6 +4,10 @@ Usage:  python archive_socet.py [--dry-run] [--user USER] [<ProjectName> ...]
 
 With no project names, a numbered menu of projects is shown.
 
+Prepro folders: if \\gigas\DTM_Projects\<ProjectName> exists it is packed into one
+<ProjectName>.tar.gz in Archiving\Gigas_prepro_archive, and the folder is deleted
+after the copy is verified. A project with no such folder is simply skipped.
+
 Network login: if \\gigas\DTM_Projects is not already reachable, you are asked
 for a username and password. Pass --user to log in as a specific account
 (e.g. --user DOMAIN\\username). The password is always typed at a hidden
@@ -21,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
 from pathlib import Path
@@ -31,7 +36,9 @@ SOCET_DATA = Path(r"C:\SOCET_SET_5.6.0\data")
 LOCATION_LIST = Path(r"C:\SOCET_SET_5.6.0\internal_dbs\DEVICE\location.list")
 
 NETWORK_SHARE = r"\\gigas\DTM_Projects"
-NETWORK_ROOT = Path(NETWORK_SHARE) / "Archiving"
+GIGAS_ROOT = Path(NETWORK_SHARE)
+NETWORK_ROOT = GIGAS_ROOT / "Archiving"
+PREPRO_ARCHIVE = NETWORK_ROOT / "Gigas_prepro_archive"
 
 GZIP_TYPES = {".dte", ".dtp", ".dtf", ".img", ".tif", ".raw", ".cub"}
 CHUNK = 8 * 1024 * 1024
@@ -180,6 +187,100 @@ def upload(src_dir, dst_dir, checksums):
         shutil.copystat(src_dir / rel, dst_dir / rel)
 
 
+class HashingReader:
+    """File wrapper that checksums everything read through it."""
+
+    def __init__(self, f):
+        self.f = f
+        self.digest = hashlib.sha256()
+
+    def read(self, size=-1):
+        data = self.f.read(size)
+        self.digest.update(data)
+        return data
+
+
+def add_entry(tar, path, arcname, expected):
+    """Add one file, folder or link to the archive and record what it should hold."""
+    info = tar.gettarinfo(str(path), arcname)
+    if info is None:
+        raise RuntimeError(f"Cannot archive (unsupported file type): {path}")
+    if info.isreg():
+        with open(path, "rb") as f:
+            reader = HashingReader(f)
+            tar.addfile(info, reader)
+        expected[arcname] = (info.size, reader.digest.hexdigest())
+    else:
+        tar.addfile(info)
+        expected[arcname] = None
+
+
+def verify_tar_gz(path, expected):
+    """Read the archive back and check every item against `expected`."""
+    seen = set()
+    with tarfile.open(path, "r:gz") as tar:
+        for member in tar:
+            if member.name not in expected:
+                raise RuntimeError(f"Unexpected item in {path}: {member.name}")
+            seen.add(member.name)
+            want = expected[member.name]
+            if want is not None:
+                with tar.extractfile(member) as f:
+                    if (member.size, sha256(f)) != want:
+                        raise RuntimeError(f"Verification failed: {member.name} in {path}")
+    missing = sorted(set(expected) - seen)
+    if missing:
+        raise RuntimeError(f"{len(missing)} items missing from {path}, e.g. {missing[0]}")
+
+
+def make_tar_gz(src_dir, dst, arc_root):
+    """Pack src_dir into the single file dst (.tar.gz) as arc_root/..., then verify it.
+
+    Each file is checksummed while it is read, and the finished archive is read
+    back and compared, so the source is only read once.
+    """
+    expected = {}
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(dst, "x:gz", compresslevel=GZIP_LEVEL) as tar:   # "x" = never overwrite
+        add_entry(tar, src_dir, arc_root, expected)
+        for root, dirs, files in os.walk(src_dir, onerror=raise_error):
+            rel = Path(root).relative_to(src_dir)
+            for name in dirs + files:
+                add_entry(tar, Path(root) / name, (Path(arc_root) / rel / name).as_posix(),
+                          expected)
+                if len(expected) % 1000 == 0:
+                    print(f"  ...{len(expected):,} items packed")
+    verify_tar_gz(dst, expected)
+    print(f"  packed {len(expected):,} items into {dst}")
+
+
+def upload_file(src, dst, expected_hash):
+    """Copy one file to the network (never overwriting) and verify it."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    print(f"  upload  {dst}")
+    with open(src, "rb") as fin, open(dst, "xb") as fout:
+        shutil.copyfileobj(fin, fout, CHUNK)
+    if file_hash(dst) != expected_hash:
+        raise RuntimeError(f"Network verification failed: {dst}")
+    shutil.copystat(src, dst)
+
+
+def remove_tree(top):
+    """Delete a folder and everything in it. Returns a list of failures."""
+    failed = []
+    for root, _, files in os.walk(top, topdown=False):
+        for name in files:
+            try:
+                remove(Path(root) / name)
+            except OSError as e:
+                failed.append(str(e))
+        try:
+            os.rmdir(root)   # only succeeds if the folder is empty
+        except OSError as e:
+            failed.append(str(e))
+    return failed
+
+
 def update_location_list(project):
     """Comment out the project's line(s) and move them to the top of the file."""
     with open(LOCATION_LIST, encoding="latin-1", newline="") as f:
@@ -209,20 +310,47 @@ class Project:
         self.prj = DATA_ROOT / f"{name}.prj"
         self.dest = get_desktop() / name
         self.network_dest = NETWORK_ROOT / name
+        # The project's pre-processing folder on gigas, packed into one .tar.gz
+        self.prepro_dir = GIGAS_ROOT / name
+        self.prepro_stage = get_desktop() / f"{name}.tar.gz"
+        self.prepro_target = PREPRO_ARCHIVE / f"{name}.tar.gz"
+        self.prepro_started = False
+        self.prepro_staged = False
+        self.prepro_size_start = self.prepro_size_archive = 0
+
+    @property
+    def has_prepro(self):
+        """True if the gigas folder exists (only meaningful once logged in)."""
+        return self.prepro_dir.is_dir()
 
     def sources(self):
         return snapshot(self.data_dir, self.images_dir, self.prj)
 
     def problems(self):
         """Reasons this project cannot be archived (empty list if none)."""
-        # Guard against names that would point somewhere other than one folder
-        if self.name in ("", ".", "..") or any(c in self.name for c in '\\/:*?"<>|'):
+        # Guard against names that would point somewhere other than one folder.
+        # "Archiving" is refused because it is the archive itself, and the
+        # prepro step deletes \\gigas\DTM_Projects\<ProjectName>.
+        if (self.name in ("", ".", "..") or any(c in self.name for c in '\\/:*?"<>|')
+                or self.name.lower() == NETWORK_ROOT.name.lower()):
             return [f"Invalid project name: {self.name!r}"]
         found = [f"Not found: {p}" for p in (self.data_dir, self.images_dir, self.prj)
                  if not p.exists()]
-        found += [f"Already exists: {p}" for p in (self.dest, self.network_dest)
-                  if p.exists()]
+        if self.network_dest.exists():
+            found.append(f"Already archived: {self.network_dest} exists")
+        if self.dest.exists():
+            found.append(f"Already exists: {self.dest}")
+        if self.has_prepro:
+            found += [f"Already exists: {p}" for p in (self.prepro_stage, self.prepro_target)
+                      if p.exists()]
         return found
+
+    def leftovers(self):
+        """Things this run may have created that must be deleted before a re-run."""
+        paths = [self.network_dest, self.dest]
+        if self.prepro_started:
+            paths += [self.prepro_target, self.prepro_stage]
+        return [str(p) for p in paths if p.exists()]
 
     def dry_run(self):
         junk = junk_files(self.data_dir, self.images_dir)
@@ -235,10 +363,34 @@ class Project:
         print(f"  {len(junk)} files to delete, {len(keep)} to archive "
               f"({readable(total_size(keep))} before gzip)")
         print(f"  Destination: {self.network_dest}")
+        if self.has_prepro:
+            snap = snapshot(self.prepro_dir)
+            print(f"  Prepro: pack {self.prepro_dir} ({len(snap)} files, "
+                  f"{readable(total_size(snap))}) into {self.prepro_target}, "
+                  f"then delete that folder")
+        else:
+            print(f"  Prepro: no folder at {self.prepro_dir} (skipped)")
+
+    def stage_prepro(self):
+        """Pack the gigas folder into one verified .tar.gz on the Desktop."""
+        print(f"Packing {self.prepro_dir} ...")
+        self.prepro_started = True
+        self.prepro_snapshot = snapshot(self.prepro_dir)
+        self.prepro_size_start = total_size(self.prepro_snapshot)
+        make_tar_gz(self.prepro_dir, self.prepro_stage, self.name)
+        self.prepro_size_archive = self.prepro_stage.stat().st_size
+        self.prepro_hash = file_hash(self.prepro_stage)
+        self.prepro_staged = True
 
     def stage(self):
-        """Clean up, then copy / gzip / verify the project onto the Desktop."""
+        """Pack the prepro folder, clean up, then copy / gzip / verify onto the Desktop."""
         print(f"\n=== {self.name} ===")
+        if self.has_prepro:
+            # Read-only on gigas, so do it before anything is changed on E:
+            self.stage_prepro()
+        else:
+            print(f"No folder at {self.prepro_dir}, skipping the prepro archive.")
+
         self.size_start = total_size(self.sources())
         junk = junk_files(self.data_dir, self.images_dir)
         for f in junk:
@@ -260,13 +412,19 @@ class Project:
         self.checksums = {f.relative_to(self.dest): file_hash(f) for f in staged}
 
     def finish(self):
-        """Upload, then remove originals. Returns steps left to do by hand."""
+        """Upload, verify, then remove originals. Returns steps left to do by hand."""
         print(f"\n=== {self.name} ===")
         upload(self.dest, self.network_dest, self.checksums)
+        if self.prepro_staged:
+            upload_file(self.prepro_stage, self.prepro_target, self.prepro_hash)
+
+        # Nothing is deleted until both copies are on the network and nothing moved
         if self.sources() != self.originals:
             raise RuntimeError("The files on E: changed since they were archived.")
+        if self.prepro_staged and snapshot(self.prepro_dir) != self.prepro_snapshot:
+            raise RuntimeError(f"{self.prepro_dir} changed since it was archived.")
 
-        print("Network copy verified. Removing originals and the Desktop copy...")
+        print("Network copies verified. Removing originals and the Desktop copies...")
         failed = []
         for f in self.verified + [self.dest / rel for rel in self.checksums]:
             try:
@@ -279,6 +437,14 @@ class Project:
                     os.rmdir(root)   # only succeeds if the folder is empty
                 except OSError as e:
                     failed.append(str(e))
+
+        if self.prepro_staged:
+            print(f"Deleted {self.prepro_dir}")
+            failed += remove_tree(self.prepro_dir)
+            try:
+                remove(self.prepro_stage)
+            except OSError as e:
+                failed.append(str(e))
 
         socet_prj = SOCET_DATA / f"{self.name}.prj"
         try:
@@ -363,22 +529,35 @@ def run(projects, dry):
             p.stage()
             staged.append(p)
         except Exception as e:
-            errors.append(f"{p.name}: staging failed, originals kept. Delete {p.dest}. ({e})")
+            errors.append(f"{p.name}: staging failed, originals kept. Delete before "
+                          f"running again: {', '.join(p.leftovers())} ({e})")
             print(errors[-1])
 
     if staged:
-        print("\nVerified and ready to move (before cleanup -> gzipped):")
+        print("\nVerified and ready to move (before cleanup -> compressed):")
         for p in staged:
-            print(f"  {p.name}: {readable(p.size_start)} -> {readable(p.size_archive)}")
-        print(f"  TOTAL: {readable(sum(p.size_start for p in staged))} -> "
-              f"{readable(sum(p.size_archive for p in staged))}")
+            line = f"  {p.name}: {readable(p.size_start)} -> {readable(p.size_archive)}"
+            if p.prepro_staged:
+                line += (f"   | prepro: {readable(p.prepro_size_start)} -> "
+                         f"{readable(p.prepro_size_archive)}")
+            print(line)
+        print(f"  TOTAL: {readable(sum(p.size_start + p.prepro_size_start for p in staged))} -> "
+              f"{readable(sum(p.size_archive + p.prepro_size_archive for p in staged))}")
         for p in staged:
             print(f"\nInspect: {p.dest}")
+            if p.prepro_staged:
+                print(f"         {p.prepro_stage}")
             if hasattr(os, "startfile"):   # Windows: open it in Explorer
                 os.startfile(p.dest)
 
+        doomed = [p.prepro_dir for p in staged if p.prepro_staged]
+        if doomed:
+            print(f"\nOnce the move is verified, these folders will be DELETED from {NETWORK_SHARE}:")
+            for d in doomed:
+                print(f"  {d}")
+
         if not yes(f"\nContinue and move {len(staged)} project(s) to {NETWORK_ROOT}?"):
-            print("Stopped. Originals are still on E:. Delete the Desktop copies "
+            print("Stopped. Originals are still on E: and gigas. Delete the Desktop copies "
                   "before running again.")
             staged = []
 
@@ -392,8 +571,8 @@ def run(projects, dry):
             else:
                 print(f"Done. Archive is at {p.network_dest}")
         except Exception as e:
-            errors.append(f"{p.name}: move failed, originals kept. "
-                          f"Delete {p.network_dest} and {p.dest}. ({e})")
+            errors.append(f"{p.name}: move failed, originals kept. Delete before running "
+                          f"again: {', '.join(p.leftovers())} ({e})")
             print(errors[-1])
 
     if errors:
